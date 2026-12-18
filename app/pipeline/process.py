@@ -1,0 +1,318 @@
+"""The heart of the product: recording -> transcript -> board text -> notes -> error check -> cards + tasks."""
+import logging
+import re
+from datetime import timedelta
+
+from sqlalchemy import delete, select
+from sqlalchemy.orm import Session
+
+from ..audio import prepare_for_asr
+from ..config import get_settings
+from ..db import SessionLocal
+from ..models import Brief, CaptureSession, Note, Task
+from ..providers import get_asr, get_llm
+from ..providers.llm_models import BoardOut, ErrorCheckOut, NotesOut, PartialOut
+from ..storage import get_storage
+from ..timeutil import get_tz, parse_due, to_local, utcnow
+from .cards import make_cards_for_session
+
+log = logging.getLogger("kognitpod.pipeline")
+
+MIN_SPEECH_LETTERS = 25  # teacher track
+MIN_WHISPER_LETTERS = 8  # student track: whispers are short
+MARK_LOOKBACK_S, MARK_LOOKAHEAD_S = 25.0, 8.0  # the button is pressed AFTER the teacher said it
+
+
+def process_session(session_id: str) -> None:
+    """Entry point used by background tasks. Never raises: failures are recorded on the session."""
+    db = SessionLocal()
+    try:
+        _process(db, session_id)
+    except Exception as e:  # noqa: BLE001
+        log.exception("processing failed for session %s", session_id)
+        db.rollback()
+        s = db.get(CaptureSession, session_id)
+        if s is not None:
+            s.status = "failed"
+            s.error = f"{type(e).__name__}: {e}"[:500]
+            db.commit()
+    finally:
+        db.close()
+
+
+def has_speech(text: str, minimum: int = MIN_SPEECH_LETTERS) -> bool:
+    """Whisper turns silence/noise into '!' or 'Thank you.'. Too few letters is not a lecture:
+    don't let the LLM invent notes from it."""
+    return sum(1 for ch in text if ch.isalpha()) >= minimum
+
+
+def split_text(text: str, limit: int) -> list[str]:
+    """Split on sentence boundaries into parts of at most ~limit characters."""
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    parts, cur = [], ""
+    for sent in sentences:
+        while len(sent) > limit:  # a single monster sentence: hard split
+            if cur:
+                parts.append(cur)
+                cur = ""
+            parts.append(sent[:limit])
+            sent = sent[limit:]
+        if cur and len(cur) + len(sent) + 1 > limit:
+            parts.append(cur)
+            cur = sent
+        else:
+            cur = f"{cur} {sent}".strip()
+    if cur:
+        parts.append(cur)
+    return parts
+
+
+# ------------------------------------------------------------------ stage 1: audio
+def _transcribe_chunks(db: Session, s: CaptureSession) -> int:
+    """Returns the number of chunks that failed."""
+    asr, storage, user = get_asr(), get_storage(), s.user
+    base_hint = None
+    if s.subject:
+        base_hint = f"{s.subject.name} lecture" + (f" by {s.subject.teacher}" if s.subject.teacher else "")
+    failed = 0
+    for chunk in s.chunks:
+        if chunk.transcribed or not chunk.path:
+            continue
+        try:
+            audio, fname, mime, dur = prepare_for_asr(storage.read(chunk.path), chunk.fmt, chunk.sample_rate, chunk.channels)
+            hint = base_hint if chunk.track == "teacher" else "student quietly whispering a question or a reminder"
+            t = asr.transcribe(audio, fname, mime, language=s.language, hint=hint)
+            chunk.text = t.text
+            chunk.segments = t.segments
+            chunk.detected_language = t.language
+            chunk.duration_s = t.duration_s or dur
+            chunk.transcribed = True
+            chunk.error = None
+            if not user.keep_audio:  # privacy default: raw audio is deleted once it is text
+                storage.delete(chunk.path)
+                chunk.path = None
+        except Exception as e:  # noqa: BLE001
+            failed += 1
+            chunk.error = f"{type(e).__name__}: {e}"[:300]
+            log.warning("chunk %s/%s of session %s failed: %s", chunk.track, chunk.seq, s.id, e)
+        db.commit()
+    return failed
+
+
+def build_timeline(s: CaptureSession) -> list[dict]:
+    """[{start, end, text}] in seconds from the start of the recording, teacher track only."""
+    t, out = 0.0, []
+    for c in sorted((c for c in s.chunks if c.track == "teacher"), key=lambda c: c.seq):
+        dur = c.duration_s or 0.0
+        if c.segments:
+            for seg in c.segments:
+                st = seg.get("start") if seg.get("start") is not None else 0.0
+                en = seg.get("end") if seg.get("end") is not None else dur
+                if seg.get("text"):
+                    out.append({"start": t + st, "end": t + en, "text": seg["text"]})
+        elif c.text:
+            out.append({"start": t, "end": t + dur, "text": c.text.strip()})
+        t += dur
+    return out
+
+
+def marks_with_context(s: CaptureSession, timeline: list[dict]) -> list[dict]:
+    """Each button press + the lecture text around it (mostly BEFORE the press)."""
+    result = []
+    for m in s.marks:
+        lo, hi = m.offset_s - MARK_LOOKBACK_S, m.offset_s + MARK_LOOKAHEAD_S
+        near = [e["text"] for e in timeline if e["end"] >= lo and e["start"] <= hi]
+        if not near and timeline:  # no overlap (timestamps drifted): take the closest segment
+            near = [min(timeline, key=lambda e: abs((e["start"] + e["end"]) / 2 - m.offset_s))["text"]]
+        result.append({"kind": m.kind, "at_s": round(m.offset_s, 1), "label": m.label, "context": " ".join(near)[:1200]})
+    return result
+
+
+# ------------------------------------------------------------------ stage 2: photos
+def _read_snapshots(db: Session, s: CaptureSession) -> None:
+    llm, storage = get_llm(), get_storage()
+    for snap in s.snapshots:
+        if snap.ocr_text is not None or not snap.path:
+            continue
+        try:
+            data = storage.read(snap.path)
+            out = llm.run("board", {"subject": s.subject.name if s.subject else None, "kind_hint": snap.kind}, BoardOut,
+                          images=[(data, snap.mime)])
+            snap.ocr_text, snap.error = out.text, None
+            snap.kind = snap.kind or out.kind  # a hint from the pendant/app ("textbook") beats the model's guess
+        except Exception as e:  # noqa: BLE001
+            snap.error = f"{type(e).__name__}: {e}"[:300]
+            log.warning("snapshot %s failed: %s", snap.id, e)
+        db.commit()
+
+
+def board_photos(s: CaptureSession) -> tuple[list[dict], dict[int, str]]:
+    """-> ([{index, kind, text}], {index: snapshot_id}); index is 1-based over photos that have readable text."""
+    photos, ids = [], {}
+    for snap in s.snapshots:
+        if snap.ocr_text and snap.ocr_text.strip():
+            idx = len(photos) + 1
+            photos.append({"index": idx, "kind": snap.kind or "other", "text": snap.ocr_text.strip()})
+            ids[idx] = snap.id
+    return photos, ids
+
+
+def _board_text(photos: list[dict]) -> str:
+    return "\n\n".join(f"[{'Textbook page' if p['kind'] == 'textbook' else 'Board photo'} {p['index']}] {p['text']}" for p in photos)
+
+
+# ------------------------------------------------------------------ stage 3: notes
+def _previous_cards(db: Session, s: CaptureSession, limit: int = 2) -> list[dict]:
+    if not s.subject_id:
+        return []
+    rows = db.execute(
+        select(Note.title, Note.summary)
+        .join(CaptureSession, CaptureSession.id == Note.session_id)
+        .where(
+            Note.user_id == s.user_id,
+            CaptureSession.subject_id == s.subject_id,
+            CaptureSession.id != s.id,
+            CaptureSession.started_at < s.started_at,
+        )
+        .order_by(CaptureSession.started_at.desc())
+        .limit(limit)
+    ).all()
+    return [{"title": t, "summary": sm} for t, sm in rows]
+
+
+def build_notes(s: CaptureSession, transcript: str, photos: list[dict], marks: list[dict], student_voice: str,
+                previous: list[dict]) -> NotesOut:
+    cfg, llm = get_settings(), get_llm()
+    tz = get_tz(s.user.timezone)
+    payload: dict = {
+        "today": to_local(utcnow(), tz).strftime("%A %Y-%m-%d %H:%M"),
+        "timezone": str(tz),
+        "output_language": s.user.output_language or "English",
+        "subject": s.subject.name if s.subject else None,
+        "teacher": s.subject.teacher if s.subject else None,
+        "source": s.source,
+        "board_photos": photos,
+        "marks": marks,
+        "student_voice": student_voice,
+        "previous": previous,
+    }
+    if len(transcript) <= cfg.transcript_direct_limit_chars:
+        payload["transcript"] = transcript
+    else:  # long lecture: summarise each part first, then merge
+        parts = split_text(transcript, cfg.transcript_direct_limit_chars)
+        payload["parts"] = [
+            llm.run("partial", {"part_index": i + 1, "part_count": len(parts), "text": text}, PartialOut).model_dump()
+            for i, text in enumerate(parts)
+        ]
+    return llm.run("notes", payload, NotesOut, max_tokens=8000)
+
+
+def _create_tasks(db: Session, s: CaptureSession, notes: NotesOut) -> None:
+    tz = get_tz(s.user.timezone)
+    done_titles = {t.title.lower() for t in db.scalars(select(Task).where(Task.session_id == s.id, Task.done.is_(True)))}
+    db.execute(delete(Task).where(Task.session_id == s.id, Task.source == "ai", Task.done.is_(False)))
+    seen: set[str] = set()
+    for item in notes.action_items:
+        title = item.title.strip()[:300]
+        key = title.lower()
+        if not title or key in seen or key in done_titles:
+            continue
+        seen.add(key)
+        db.add(Task(user_id=s.user_id, session_id=s.id, title=title, kind=item.kind, due_at=parse_due(item.due, tz),
+                    source="ai", evidence=item.evidence[:500]))
+
+
+# ------------------------------------------------------------------ orchestration
+def _process(db: Session, session_id: str) -> None:
+    s = db.get(CaptureSession, session_id)
+    if s is None:
+        return
+    cfg = get_settings()
+    s.status, s.error = "processing", None
+    db.commit()
+
+    failed_chunks = _transcribe_chunks(db, s)
+    _read_snapshots(db, s)
+
+    teacher = [c.text.strip() for c in s.chunks if c.track == "teacher" and c.text and c.text.strip()]
+    student = [c.text.strip() for c in sorted(s.chunks, key=lambda c: c.seq) if c.track == "student" and c.text and c.text.strip()]
+    transcript = "\n".join(teacher)
+    if not has_speech(transcript):
+        transcript = ""
+    student_voice = " ".join(student)
+    if not has_speech(student_voice, MIN_WHISPER_LETTERS):
+        student_voice = ""
+    photos, snapshot_ids = board_photos(s)
+    board_text = _board_text(photos)
+
+    if not transcript and not board_text:
+        s.status = "failed"
+        s.error = (
+            f"{failed_chunks} audio chunk(s) could not be transcribed."
+            if failed_chunks
+            else "No speech detected in the recording. Check the microphone, distance and volume, then record again."
+        )
+        db.commit()
+        return
+
+    llm = get_llm()
+    marks = marks_with_context(s, build_timeline(s))
+    notes = build_notes(s, transcript, photos, marks, student_voice, _previous_cards(db, s))
+
+    flags: list[dict] = []
+    if transcript:
+        try:
+            checked = llm.run(
+                "errors",
+                {"subject": s.subject.name if s.subject else None, "transcript": transcript[: cfg.error_check_limit_chars]},
+                ErrorCheckOut,
+            )
+            flags = [f.model_dump() for f in checked.flags]
+        except Exception as e:  # noqa: BLE001 - the error check is a bonus, never fatal
+            log.warning("error check failed for %s: %s", s.id, e)
+
+    blocks = []
+    for b in notes.concept_blocks:
+        d = b.model_dump()
+        d["snapshot_ids"] = [snapshot_ids[i] for i in b.board_refs if i in snapshot_ids]
+        blocks.append(d)
+
+    note = db.scalar(select(Note).where(Note.session_id == s.id))
+    if note is None:
+        note = Note(session_id=s.id, user_id=s.user_id)
+        db.add(note)
+    note.title = notes.title[:200]
+    note.language = s.user.output_language or "English"
+    note.summary = notes.summary
+    note.key_points = notes.key_points
+    note.concept_blocks = blocks
+    note.action_items = [a.model_dump() for a in notes.action_items]
+    note.stressed = notes.stressed
+    note.marked_moments = [m.model_dump() for m in notes.marked_moments]
+    note.doubts = [d.model_dump() for d in notes.doubts]
+    note.revision_topics = notes.revision_topics
+    note.glossary = [g.model_dump() for g in notes.glossary]
+    note.flags = flags
+    note.transcript = transcript
+    note.student_voice = student_voice
+    note.board_text = board_text
+    note.model = getattr(llm, "model", "")[:80]
+
+    _create_tasks(db, s, notes)
+    try:  # flashcards are generated from the checked notes; a failure here must not lose the notes
+        make_cards_for_session(db, s, notes, flags)
+    except Exception as e:  # noqa: BLE001
+        log.warning("flashcards failed for %s: %s", s.id, e)
+
+    if not s.title:
+        s.title = note.title
+    durations = [c.duration_s for c in s.chunks if c.duration_s and c.track == "teacher"]
+    if durations:
+        s.duration_s = float(sum(durations))
+    if s.ended_at is None:  # offline-synced recordings: end = start + audio length, not the sync time
+        s.ended_at = s.started_at + timedelta(seconds=s.duration_s) if s.duration_s else utcnow()
+    if s.subject_id:
+        db.execute(delete(Brief).where(Brief.user_id == s.user_id, Brief.subject_id == s.subject_id))
+    s.status = "ready"
+    s.error = f"{failed_chunks} audio chunk(s) could not be transcribed; re-process to retry." if failed_chunks else None
+    db.commit()

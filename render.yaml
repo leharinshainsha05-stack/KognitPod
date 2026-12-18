@@ -1,0 +1,32 @@
+# Render blueprint. A persistent disk is REQUIRED: without it the database and files vanish on every deploy.
+services:
+  - type: web
+    name: kognitpod-api
+    runtime: docker
+    plan: starter            # free instances sleep and have no disk; use at least "starter" for the hackathon demo
+    healthCheckPath: /health
+    disk:
+      name: kognitpod-data
+      mountPath: /data
+      sizeGB: 5
+    envVars:
+      - key: KP_ENV
+        value: prod
+      - key: KP_SECRET_KEY
+        generateValue: true
+      - key: KP_CORS_ORIGINS
+        value: https://YOUR-PWA-DOMAIN
+      - key: KP_ASR_PROVIDER
+        value: openai
+      - key: KP_ASR_BASE_URL
+        value: https://api.groq.com/openai/v1
+      - key: KP_ASR_MODEL
+        value: whisper-large-v3
+      - key: KP_ASR_API_KEY
+        sync: false
+      - key: KP_LLM_PROVIDER
+        value: anthropic
+      - key: KP_LLM_MODEL
+        value: claude-sonnet-5-5
+      - key: KP_LLM_API_KEY
+        sync: false

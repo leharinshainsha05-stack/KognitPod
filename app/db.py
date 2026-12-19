@@ -12,8 +12,10 @@ class Base(DeclarativeBase):
 
 def _normalise_url(url: str) -> str:
     # Render / Heroku style URLs
-    if url.startswith("postgres://"):
-        return "postgresql://" + url[len("postgres://"):]
+    # always use the psycopg (v3) driver, whatever the host calls its URL
+    for prefix in ("postgres://", "postgresql://"):
+        if url.startswith(prefix):
+            return "postgresql+psycopg://" + url[len(prefix):]
     return url
 
 

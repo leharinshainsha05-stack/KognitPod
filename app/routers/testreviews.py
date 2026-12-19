@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 from ..config import get_settings
 from ..db import get_db
 from ..deps import get_current_user
-from ..models import Flashcard, Subject, TestReview, User
+from ..models import Flashcard, Subject, TestReview, User, new_id
 from ..pipeline.testreview import process_test_review
 from ..schemas import TestReviewOut
 from ..storage import get_storage
@@ -44,10 +44,7 @@ def create_test_review(
         sub = db.get(Subject, subject_id)
         if not sub or sub.user_id != user.id:
             raise HTTPException(404, "Subject not found")
-    review = TestReview(user_id=user.id, subject_id=subject_id, title=title.strip()[:200], typed_text=typed_text.strip(),
-                        answer_key=answer_key.strip(), status="processing")
-    db.add(review)
-    db.flush()
+    review_id = new_id()  # known up front so the photos are stored before any database write
     stored = []
     for i, f in enumerate(files):
         data = f.file.read(cfg.max_image_bytes + 1)
@@ -57,9 +54,12 @@ def create_test_review(
         if not mime:
             raise HTTPException(415, f"{f.filename}: not a JPEG/PNG/WebP image (export PDF pages as photos first)")
         ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}[mime]
-        path = get_storage().save(f"u/{user.id}/t/{review.id}/page_{i}.{ext}", data)
+        path = get_storage().save(f"u/{user.id}/t/{review_id}/page_{i}.{ext}", data)
         stored.append({"path": path, "mime": mime})
-    review.image_paths = stored
+    review = TestReview(id=review_id, user_id=user.id, subject_id=subject_id, title=title.strip()[:200],
+                        typed_text=typed_text.strip(), answer_key=answer_key.strip(), status="processing",
+                        image_paths=stored)
+    db.add(review)
     db.commit()
     background.add_task(process_test_review, review.id)
     return review
@@ -92,6 +92,7 @@ def delete_review(review_id: str, user: User = Depends(get_current_user), db: Se
     if r.status == "processing":
         raise HTTPException(409, "Still processing; try again in a moment")
     db.execute(delete(Flashcard).where(Flashcard.test_review_id == r.id))
-    get_storage().delete_tree(f"u/{user.id}/t/{r.id}")
+    folder = f"u/{user.id}/t/{r.id}"
     db.delete(r)
     db.commit()
+    get_storage().delete_tree(folder)

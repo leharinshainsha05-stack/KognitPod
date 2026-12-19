@@ -68,6 +68,7 @@ def delete_my_account(body: DeleteAccountIn, user: User = Depends(get_current_us
         raise HTTPException(403, "Wrong password")
     if db.scalar(select(CaptureSession.id).where(CaptureSession.user_id == user.id, CaptureSession.status == "processing")):
         raise HTTPException(409, "A recording is still being processed; try again in a minute")
-    get_storage().delete_tree(f"u/{user.id}")
+    folder = f"u/{user.id}"
     db.delete(user)
     db.commit()
+    get_storage().delete_tree(folder)

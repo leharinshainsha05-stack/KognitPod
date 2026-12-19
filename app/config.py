@@ -10,6 +10,7 @@ class Settings(BaseSettings):
     secret_key: str = "dev-secret-change-me"
     database_url: str = "sqlite:///./data/kognitpod.db"
     data_dir: str = "./data"
+    storage: str = "local"  # "local" = files on disk; "db" = photos/audio kept in the database (use this on hosts without a disk)
     cors_origins: str = "*"
     access_token_minutes: int = 60 * 24 * 7
     default_timezone: str = "Asia/Kolkata"

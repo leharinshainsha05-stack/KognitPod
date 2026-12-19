@@ -18,7 +18,7 @@ from ..audio import ALL_FORMATS, MIME_TO_FMT
 from ..config import get_settings
 from ..db import SessionLocal, get_db
 from ..deps import Actor, get_actor, get_current_user, raw_body, resolve_token
-from ..models import AudioChunk, CaptureSession, Flashcard, Mark, Note, Snapshot, Subject, Task, User
+from ..models import AudioChunk, CaptureSession, Flashcard, Mark, Note, Snapshot, Subject, Task, User, new_id
 from ..pipeline.process import process_session
 from ..schemas import (
     FinishIn,
@@ -301,12 +301,13 @@ def upload_snapshot(
         return dup
     if s.status != "recording":
         raise HTTPException(409, f"Session is {s.status}; it no longer accepts photos")
-    snap = Snapshot(session_id=s.id, mime=mime, size_bytes=len(data), sha256=sha, kind=kind,
+    # store the bytes first (before any database write), so a database-backed storage never waits on our own transaction
+    snap_id = new_id()
+    ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}[mime]
+    path = get_storage().save(f"u/{actor.user.id}/s/{s.id}/snap_{snap_id}.{ext}", data)
+    snap = Snapshot(id=snap_id, session_id=s.id, mime=mime, size_bytes=len(data), sha256=sha, kind=kind, path=path,
                     captured_at=_naive_utc(captured_at) if captured_at else utcnow())
     db.add(snap)
-    db.flush()
-    ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}[mime]
-    snap.path = get_storage().save(f"u/{actor.user.id}/s/{s.id}/snap_{snap.id}.{ext}", data)
     db.commit()
     return snap
 
@@ -373,9 +374,10 @@ def delete_session(session_id: str, user: User = Depends(get_current_user), db: 
         raise HTTPException(409, "Session is being processed; try again in a moment")
     db.execute(delete(Task).where(Task.session_id == s.id, Task.source == "ai"))
     db.execute(delete(Flashcard).where(Flashcard.session_id == s.id, Flashcard.source == "lecture"))
-    get_storage().delete_tree(f"u/{user.id}/s/{s.id}")
+    folder = f"u/{user.id}/s/{s.id}"
     db.delete(s)
     db.commit()
+    get_storage().delete_tree(folder)  # after the commit, so database-backed storage never waits on our own transaction
 
 
 # ------------------------------------------------------------------ websocket (desktop / browser streaming)

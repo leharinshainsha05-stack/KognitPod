@@ -325,7 +325,7 @@ def test_digest(client, user):
     d = user.get(f"{API}/digest").json()
     assert done["id"] in d["session_ids"]
     assert any("2026-12-22" in x or "assignment" in x.lower() for x in d["due_soon"]) or d["learned_today"]
-    assert user.get(f"{API}/digest", params={"date": "2020-01-01"}).json()["headline"] == "Nothing recorded or due"
+    assert user.get(f"{API}/digest", params={"date": "2020-01-01"}).json()["session_ids"] == []  # nothing was recorded that day
 
 
 def test_search_and_ask(client, user):

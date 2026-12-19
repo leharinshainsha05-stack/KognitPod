@@ -428,3 +428,38 @@ def test_old_database_gets_the_new_column(tmp_path):
         cols = {r[1] for r in c.execute(sa.text("PRAGMA table_info(notes)"))}
         assert "language" in cols and "title" in cols
         assert c.execute(sa.text("SELECT language FROM notes")).scalar() == "English"
+
+
+def test_db_storage_keeps_files_in_the_database(client, user, monkeypatch):
+    """For hosts with no persistent disk (Render free tier): photos and in-flight audio live in the database."""
+    import app.storage as storage_mod
+    from app.db import SessionLocal
+    from app.models import Blob
+
+    monkeypatch.setattr(storage_mod, "_storage", storage_mod.DbStorage())
+    st = storage_mod.get_storage()
+    st.save("u/a/s/b/x.bin", b"123")
+    st.save("u/a/s/b/x.bin", b"456")  # overwrite
+    assert st.read("u/a/s/b/x.bin") == b"456"
+    st.save("u/a/s/bb/y.bin", b"789")
+    st.delete_tree("u/a/s/b")  # must not touch the sibling folder "bb"
+    with pytest.raises(FileNotFoundError):
+        st.read("u/a/s/b/x.bin")
+    assert st.read("u/a/s/bb/y.bin") == b"789"
+    st.delete("u/a/s/bb/y.bin")
+
+    set_providers(asr=RoleASR(LECTURE_1, ""))
+    s = user.post(f"{API}/sessions", json={}).json()
+    post_chunk(client, user.h, s["id"], 0, "teacher")
+    snap = client.post(f"{API}/sessions/{s['id']}/snapshots", content=JPEG, headers=user.h).json()
+    with SessionLocal() as db:
+        assert db.query(Blob).count() == 2  # one audio chunk + one photo, no files on disk
+    user.post(f"{API}/sessions/{s['id']}/finish")
+    assert wait_for_status(user, s["id"])["status"] == "ready"
+    with SessionLocal() as db:
+        assert db.query(Blob).count() == 1  # raw audio deleted after transcription, photo kept
+    img = client.get(f"{API}/sessions/{s['id']}/snapshots/{snap['id']}/image", headers=user.h)
+    assert img.status_code == 200 and img.content == JPEG
+    assert user.delete(f"{API}/sessions/{s['id']}").status_code == 204
+    with SessionLocal() as db:
+        assert db.query(Blob).count() == 0

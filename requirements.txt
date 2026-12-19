@@ -8,7 +8,7 @@ httpx>=0.27
 PyJWT>=2.8
 # Optional: local speech-to-text (KP_ASR_PROVIDER=faster_whisper)
 # faster-whisper>=1.0
-# Optional: Postgres (KP_DATABASE_URL=postgresql+psycopg://...)
-# psycopg[binary]>=3.1
+# Postgres driver (used when KP_DATABASE_URL points at Postgres, e.g. Neon/Supabase; harmless otherwise)
+psycopg[binary]>=3.1
 # Dev / tests
 pytest>=8.0

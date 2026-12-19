@@ -1,6 +1,9 @@
-"""Local file storage. Swap this class for S3/Supabase Storage later; the rest of the app only uses these 4 methods."""
+"""File storage. Two backends with the same 4 methods (save/read/delete/delete_tree): LocalStorage (files on disk) and
+DbStorage (bytes in the database, for hosts without a persistent disk). Pick with KP_STORAGE=local|db."""
 import shutil
 from pathlib import Path
+
+from sqlalchemy import delete as sa_delete
 
 from .config import get_settings
 
@@ -42,11 +45,57 @@ class LocalStorage:
             pass
 
 
-_storage: LocalStorage | None = None
+class DbStorage:
+    """Keeps file bytes in the `blobs` table. Survives restarts and redeploys because the database does."""
+
+    def save(self, rel: str, data: bytes) -> str:
+        from .db import SessionLocal
+        from .models import Blob
+
+        with SessionLocal() as db:
+            row = db.get(Blob, rel)
+            if row:
+                row.data = data
+            else:
+                db.add(Blob(path=rel, data=data))
+            db.commit()
+        return rel
+
+    def read(self, rel: str) -> bytes:
+        from .db import SessionLocal
+        from .models import Blob
+
+        with SessionLocal() as db:
+            row = db.get(Blob, rel)
+            if row is None:
+                raise FileNotFoundError(rel)
+            return bytes(row.data)
+
+    def delete(self, rel: str | None) -> None:
+        if not rel:
+            return
+        from .db import SessionLocal
+        from .models import Blob
+
+        with SessionLocal() as db:
+            db.execute(sa_delete(Blob).where(Blob.path == rel))
+            db.commit()
+
+    def delete_tree(self, rel_dir: str) -> None:
+        from .db import SessionLocal
+        from .models import Blob
+
+        with SessionLocal() as db:
+            db.execute(sa_delete(Blob).where(Blob.path.startswith(rel_dir.rstrip("/") + "/", autoescape=True)))
+            db.commit()
 
 
-def get_storage() -> LocalStorage:
+_storage = None
+
+
+def get_storage():
     global _storage
     if _storage is None:
-        _storage = LocalStorage(str(Path(get_settings().data_dir) / "files"))
+        cfg = get_settings()
+        _storage = DbStorage() if cfg.storage == "db" else LocalStorage(str(Path(cfg.data_dir) / "files"))
     return _storage

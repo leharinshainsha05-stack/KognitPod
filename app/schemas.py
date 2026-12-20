@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PlainSerializer
@@ -84,12 +84,16 @@ class SubjectIn(BaseModel):
     name: str = Field(min_length=1, max_length=160)
     teacher: str = Field(default="", max_length=160)
     code: str = Field(default="", max_length=40)
+    confidence: int = Field(default=3, ge=1, le=5, description="your own rating: 1 = lost, 5 = confident")
+    exam_date: date | None = None
 
 
 class SubjectPatch(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=160)
     teacher: str | None = Field(default=None, max_length=160)
     code: str | None = Field(default=None, max_length=40)
+    confidence: int | None = Field(default=None, ge=1, le=5)
+    exam_date: date | None = None  # send null to clear
 
 
 class SubjectOut(ORM):
@@ -97,6 +101,8 @@ class SubjectOut(ORM):
     name: str
     teacher: str
     code: str
+    confidence: int = 3
+    exam_date: date | None = None
 
 
 class SlotIn(BaseModel):
@@ -105,6 +111,14 @@ class SlotIn(BaseModel):
     start_time: str = Field(pattern=r"^\d{1,2}:\d{2}$", description="HH:MM, local time")
     end_time: str = Field(pattern=r"^\d{1,2}:\d{2}$")
     room: str = Field(default="", max_length=80)
+
+
+class SlotPatch(BaseModel):
+    subject_id: str | None = None
+    weekday: int | None = Field(default=None, ge=0, le=6)
+    start_time: str | None = Field(default=None, pattern=r"^\d{1,2}:\d{2}$")
+    end_time: str | None = Field(default=None, pattern=r"^\d{1,2}:\d{2}$")
+    room: str | None = Field(default=None, max_length=80)
 
 
 class SlotOut(ORM):

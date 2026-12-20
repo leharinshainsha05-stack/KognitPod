@@ -104,7 +104,7 @@ All settings:
 ```powershell
 pytest
 ```
-Expected: `51 passed`.
+Expected: `61 passed`.
 
 **Real check** with your real keys. This runs every feature once and prints PASS / WARN / FAIL for each step:
 
@@ -194,6 +194,7 @@ These work in the plumbing; whether the AI's output is *good* on real classes is
 | 1-tap peer notes | read-only link, no account needed, revocable | `POST/DELETE /sessions/{id}/share`, `GET /shared/{token}/view` |
 | Note-grounded Q&A | answers only from your notes | `POST /ask`, `GET /search` |
 | Extras | pre-class brief, insights (weak topics, streak) | `/brief`, `/brief/next`, `/insights` |
+| Own study schedule (not the college timetable) | each subject has a confidence (1-5) and optional exam date; with mock-test mistakes, forgotten/overdue cards and unanswered doubts these give a "need" score; the weekly study budget is shared out by need and placed in your free windows around your classes; re-plan any time, your own/moved/finished blocks are kept; blocks also appear in the calendar feed | `PATCH /subjects/{id}`, `GET/PUT /study-plan/settings`, `GET /study-plan/needs`, `GET /study-plan`, `POST /study-plan/generate`, `POST/PATCH/DELETE /study-plan/blocks` |
 | Language | `PATCH /me {"output_language": "Tamil"}` sets the language for new notes, cards, guide, brief, digest and Ask. Old notes keep the language they were written in (`note.language`); the app's "Rewrite in my language" button calls `POST /sessions/{id}/reprocess`. The share page uses matching labels (English, Tamil, Hindi; others fall back to English) | `/me`, `/sessions/{id}/reprocess` |
 
 **Pendant & desktop**
@@ -271,6 +272,7 @@ app/
   audio.py              audio helpers (PCM, IMA-ADPCM)
   providers/            speech + AI connections, mock, and prompts.py  (all prompts are here: tune them here)
   pipeline/
+    studyplan.py        the personal study schedule (need scores + placing blocks)
     process.py          recording -> transcript -> photo text -> notes -> error check -> cards + tasks
     cards.py            flashcards + spaced repetition
     testreview.py       mock-test review
@@ -280,7 +282,7 @@ client/                 kognitpod-api.js (JS client for the app screens) + smoke
 docs/FIRMWARE_API.md    contract for the pendant firmware
 firmware/adpcm_encoder.c  audio encoder for the pendant (matches the server exactly)
 scripts/                demo_pendant.py, smoke_all.py
-tests/                  51 automatic tests
+tests/                  61 automatic tests
 Dockerfile, render.yaml, requirements.txt, .env.example
 ```
 

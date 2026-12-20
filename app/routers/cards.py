@@ -24,6 +24,7 @@ def list_cards(
     due: bool = Query(False, description="only cards that are due for review now"),
     subject_id: str | None = None,
     source: str | None = Query(None, description="lecture | mock_test | manual"),
+    topic: str | None = Query(None, description="exact topic name (case-insensitive), e.g. one from GET /insights weak_topics"),
     limit: int = Query(50, ge=1, le=200),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -35,6 +36,8 @@ def list_cards(
         q = q.where(Flashcard.subject_id == subject_id)
     if source:
         q = q.where(Flashcard.source == source)
+    if topic:
+        q = q.where(func.lower(Flashcard.topic) == topic.strip().lower())
     return db.scalars(q.order_by(Flashcard.due_at).limit(limit)).all()
 
 

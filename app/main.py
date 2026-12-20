@@ -14,7 +14,8 @@ from .models import CaptureSession, TestReview
 from .pipeline.process import process_session
 from .pipeline.testreview import process_test_review
 from .providers.base import ProviderError
-from .routers import auth, calendar, cards, device, devices, privacy, sessions, share, study, subjects, tasks, testreviews
+from .routers import (auth, calendar, cards, device, devices, privacy, sessions, share, study, studyplan, subjects, tasks,
+                      testreviews)
 
 log = logging.getLogger("kognitpod")
 API = "/api/v1"
@@ -64,7 +65,7 @@ def create_app() -> FastAPI:
     )
 
     for r in (auth.router, devices.router, device.router, subjects.router, sessions.router, share.router, cards.router,
-              testreviews.router, tasks.router, study.router, calendar.router, privacy.router):
+              testreviews.router, tasks.router, study.router, studyplan.router, calendar.router, privacy.router):
         app.include_router(r, prefix=API)
     app.include_router(sessions.ws_router, prefix=API)
 

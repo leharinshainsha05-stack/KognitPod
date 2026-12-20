@@ -72,6 +72,9 @@ class Account:
     def patch(self, url, **kw):
         return self.client.patch(url, **self._hdr(kw))
 
+    def put(self, url, **kw):
+        return self.client.put(url, **self._hdr(kw))
+
     def delete(self, url, **kw):
         return self.client.delete(url, **self._hdr(kw))
 

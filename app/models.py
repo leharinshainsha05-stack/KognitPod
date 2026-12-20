@@ -1,9 +1,10 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 
 from sqlalchemy import (
     JSON,
     Boolean,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -34,6 +35,8 @@ class User(Base):
     consent_recording: Mapped[bool] = mapped_column(Boolean, default=False)
     keep_audio: Mapped[bool] = mapped_column(Boolean, default=False)
     output_language: Mapped[str] = mapped_column(String(40), default="English")
+    study_hours_per_week: Mapped[float] = mapped_column(Float, default=8.0)  # personal study budget (not class time)
+    study_windows: Mapped[list | None] = mapped_column(JSON, nullable=True)  # [{"weekday":0,"start":"18:00","end":"21:00"}]; None = evenings
     calendar_token: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
@@ -46,6 +49,7 @@ class User(Base):
     digests = relationship("Digest", cascade="all, delete-orphan")
     guides = relationship("Guide", cascade="all, delete-orphan")
     cards = relationship("Flashcard", cascade="all, delete-orphan")
+    study_blocks = relationship("StudyBlock", cascade="all, delete-orphan")
     test_reviews = relationship("TestReview", cascade="all, delete-orphan")
 
 
@@ -73,6 +77,8 @@ class Subject(Base):
     name: Mapped[str] = mapped_column(String(160))
     teacher: Mapped[str] = mapped_column(String(160), default="")
     code: Mapped[str] = mapped_column(String(40), default="")
+    confidence: Mapped[int] = mapped_column(Integer, default=3)  # student's own rating, 1 (lost) .. 5 (confident)
+    exam_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
     user = relationship("User", back_populates="subjects")
@@ -319,3 +325,21 @@ class Blob(Base):
     path: Mapped[str] = mapped_column(String(500), primary_key=True)
     data: Mapped[bytes] = mapped_column(LargeBinary)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class StudyBlock(Base):
+    """One planned slot of the student's OWN study time (separate from the fixed college timetable)."""
+
+    __tablename__ = "study_blocks"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    subject_id: Mapped[str] = mapped_column(ForeignKey("subjects.id", ondelete="CASCADE"), index=True)
+    start_at: Mapped[datetime] = mapped_column(DateTime, index=True)  # naive UTC
+    end_at: Mapped[datetime] = mapped_column(DateTime)
+    status: Mapped[str] = mapped_column(String(10), default="planned")  # planned | done | skipped
+    source: Mapped[str] = mapped_column(String(10), default="auto")  # auto = made by the planner, manual = made/moved by the student
+    note: Mapped[str] = mapped_column(String(200), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+    subject = relationship("Subject")

@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from ..db import get_db
 from ..deps import get_current_user
-from ..models import CaptureSession, Flashcard, Subject, Task, TestReview, TimetableSlot, User
+from ..models import CaptureSession, Flashcard, StudyBlock, Subject, Task, TestReview, TimetableSlot, User
 from ..schemas import DeleteAccountIn
 from ..security import verify_password
 from ..storage import get_storage
@@ -51,6 +51,13 @@ def export_my_data(user: User = Depends(get_current_user), db: Session = Depends
                        for c in db.scalars(select(Flashcard).where(Flashcard.user_id == user.id))],
         "test_reviews": [{"title": r.title, "status": r.status, "result": r.result, "created_at": _iso(r.created_at)}
                          for r in db.scalars(select(TestReview).where(TestReview.user_id == user.id))],
+        "study_plan": {
+            "weekly_hours": user.study_hours_per_week, "windows": user.study_windows,
+            "subject_settings": [{"subject_id": s.id, "confidence": s.confidence, "exam_date": s.exam_date.isoformat() if s.exam_date else None}
+                                 for s in db.scalars(select(Subject).where(Subject.user_id == user.id))],
+            "blocks": [{"subject_id": b.subject_id, "start_at": _iso(b.start_at), "end_at": _iso(b.end_at), "status": b.status, "source": b.source}
+                       for b in db.scalars(select(StudyBlock).where(StudyBlock.user_id == user.id))],
+        },
         "tasks": [{"title": t.title, "kind": t.kind, "due_at": _iso(t.due_at), "done": t.done, "source": t.source}
                   for t in db.scalars(select(Task).where(Task.user_id == user.id))],
     }

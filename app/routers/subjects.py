@@ -9,7 +9,7 @@ from ..ics import parse_ics
 from ..models import Subject, TimetableSlot, User
 from ..providers import get_llm
 from ..providers.llm_models import TimetableOut
-from ..schemas import SlotIn, SlotOut, SubjectIn, SubjectOut, SubjectPatch
+from ..schemas import SlotIn, SlotOut, SlotPatch, SubjectIn, SubjectOut, SubjectPatch
 from ..services import next_slot, user_slots
 from ..timeutil import valid_hhmm, parse_hhmm
 
@@ -41,7 +41,7 @@ def _own_subject(db: Session, user: User, subject_id: str) -> Subject:
 def update_subject(subject_id: str, body: SubjectPatch, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     subject = _own_subject(db, user, subject_id)
     for k, v in body.model_dump(exclude_unset=True).items():
-        if v is not None:
+        if v is not None or k == "exam_date":  # exam_date may be set back to null
             setattr(subject, k, v)
     db.commit()
     return subject
@@ -79,6 +79,24 @@ def add_slot(body: SlotIn, user: User = Depends(get_current_user), db: Session =
     slot = TimetableSlot(user_id=user.id, **body.model_dump())
     db.add(slot)
     db.commit()
+    return slot
+
+
+@router.patch("/timetable/slots/{slot_id}", response_model=SlotOut)
+def update_slot(slot_id: str, body: SlotPatch, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Change one class (new room, time, day or subject) without deleting and re-adding it."""
+    slot = db.get(TimetableSlot, slot_id)
+    if not slot or slot.user_id != user.id:
+        raise HTTPException(404, "Slot not found")
+    data = body.model_dump(exclude_unset=True)
+    data = {k: v for k, v in data.items() if v is not None}
+    if "subject_id" in data:
+        _own_subject(db, user, data["subject_id"])
+    _validate_times(data.get("start_time", slot.start_time), data.get("end_time", slot.end_time))
+    for k, v in data.items():
+        setattr(slot, k, v)
+    db.commit()
+    db.refresh(slot)
     return slot
 
 

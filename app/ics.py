@@ -30,7 +30,7 @@ def _utc(dt: datetime) -> str:
     return dt.strftime("%Y%m%dT%H%M%SZ")
 
 
-def build_calendar(user, slots, tasks, include_revision: bool = True) -> str:
+def build_calendar(user, slots, tasks, include_revision: bool = True, blocks=()) -> str:
     tz = get_tz(user.timezone)
     now = utcnow()
     now_local = to_local(now, tz)
@@ -87,6 +87,10 @@ def build_calendar(user, slots, tasks, include_revision: bool = True) -> str:
         if t.done or not t.due_at:
             continue
         event(f"task-{t.id}", t.due_at, t.due_at + timedelta(minutes=30), f"Due: {t.title}", t.evidence, alarms=["-P1D", "-PT1H"])
+
+    for b in blocks:  # the student's own planned study time
+        if b.status == "planned":
+            event(f"study-{b.id}", b.start_at, b.end_at, f"Study: {b.subject.name}", b.note or "Planned in KognitPod", alarms=["-PT10M"])
 
     lines.append("END:VCALENDAR")
     return "\r\n".join(_fold(l) for l in lines) + "\r\n"

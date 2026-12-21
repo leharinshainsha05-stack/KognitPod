@@ -148,7 +148,7 @@ class AudioChunk(Base):
     transcribed: Mapped[bool] = mapped_column(Boolean, default=False)
     text: Mapped[str | None] = mapped_column(Text, nullable=True)
     segments: Mapped[list | None] = mapped_column(JSON, nullable=True)
-    detected_language: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    detected_language: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 

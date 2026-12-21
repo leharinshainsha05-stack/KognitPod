@@ -84,7 +84,7 @@ def _transcribe_chunks(db: Session, s: CaptureSession) -> int:
             t = asr.transcribe(audio, fname, mime, language=s.language, hint=hint)
             chunk.text = t.text
             chunk.segments = t.segments
-            chunk.detected_language = t.language
+            chunk.detected_language = (t.language or "")[:64] or None
             chunk.duration_s = t.duration_s or dur
             chunk.transcribed = True
             chunk.error = None

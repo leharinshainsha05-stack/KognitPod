@@ -65,6 +65,7 @@ def _out(s: CaptureSession, chunk_count: int, snapshot_count: int) -> SessionOut
     return SessionOut(
         id=s.id,
         source=s.source,
+        mode=s.mode,
         title=s.title,
         subject_id=s.subject_id,
         language=s.language,
@@ -172,6 +173,7 @@ def create_session(body: SessionCreate, actor: Actor = Depends(get_actor), db: S
         device_id=actor.device.id if actor.device else None,
         subject_id=subject_id,
         source=body.source,
+        mode=body.mode,
         title=body.title.strip(),
         language=body.language,
         started_at=started,

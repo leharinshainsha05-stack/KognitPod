@@ -134,11 +134,11 @@ class SlotOut(ORM):
 # ------------------------------------------------------------------ sessions
 class SessionCreate(BaseModel):
     source: Literal["pendant", "desktop", "phone", "self_study"] = "pendant"
+    mode: Literal["offline", "live"] = "offline"
     title: str = Field(default="", max_length=200)
     subject_id: str | None = None
     language: str | None = Field(default=None, max_length=16, description="ISO code like 'en' or 'ta'; omit to auto-detect")
     started_at: UTCDateTime | None = Field(default=None, description="Set this when syncing a recording made offline")
-
 
 class FinishIn(BaseModel):
     ended_at: UTCDateTime | None = None
@@ -179,6 +179,7 @@ class NoteFull(NoteOut):
 class SessionOut(BaseModel):
     id: str
     source: str
+    mode: Literal["offline", "live"] = "offline"
     title: str
     subject_id: str | None
     language: str | None

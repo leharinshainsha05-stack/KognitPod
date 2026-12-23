@@ -110,6 +110,7 @@ class CaptureSession(Base):
     device_id: Mapped[str | None] = mapped_column(ForeignKey("devices.id", ondelete="SET NULL"), nullable=True)
     subject_id: Mapped[str | None] = mapped_column(ForeignKey("subjects.id", ondelete="SET NULL"), nullable=True, index=True)
     source: Mapped[str] = mapped_column(String(16), default="pendant")  # pendant | desktop | phone
+    mode: Mapped[str] = mapped_column(String(16), default="offline")    # offline | live
     title: Mapped[str] = mapped_column(String(200), default="")
     language: Mapped[str | None] = mapped_column(String(16), nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="recording", index=True)  # recording|processing|ready|failed

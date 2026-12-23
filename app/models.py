@@ -166,6 +166,7 @@ class Snapshot(Base):
     sha256: Mapped[str] = mapped_column(String(64), default="")
     captured_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     kind: Mapped[str | None] = mapped_column(String(24), nullable=True)  # whiteboard | slide | notes | other
+    concept_block_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     ocr_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
 

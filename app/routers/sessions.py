@@ -282,6 +282,7 @@ def upload_snapshot(
     session_id: str,
     captured_at: datetime | None = Query(None, description="ISO time the photo was taken (offline sync)"),
     kind: Literal["whiteboard", "slide", "textbook", "notes", "other"] | None = Query(None, description="what the photo shows, if the pendant/app knows"),
+    concept_block_id: str | None = Query(None, description="Link a deferred notebook/textbook photo directly to a Concept Block"),
     data: bytes = Depends(raw_body),
     actor: Actor = Depends(get_actor),
     db: Session = Depends(get_db),
@@ -299,14 +300,26 @@ def upload_snapshot(
     dup = db.scalar(select(Snapshot).where(Snapshot.session_id == s.id, Snapshot.sha256 == sha))
     if dup:
         return dup
-    if s.status != "recording":
+
+    # Allow deferred notebook/textbook photos even after recording is finished
+    is_deferred_book_photo = kind in ("textbook", "notes") or concept_block_id is not None
+    if s.status != "recording" and not (is_deferred_book_photo and s.status == "ready"):
         raise HTTPException(409, f"Session is {s.status}; it no longer accepts photos")
-    # store the bytes first (before any database write), so a database-backed storage never waits on our own transaction
+
     snap_id = new_id()
     ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}[mime]
     path = get_storage().save(f"u/{actor.user.id}/s/{s.id}/snap_{snap_id}.{ext}", data)
-    snap = Snapshot(id=snap_id, session_id=s.id, mime=mime, size_bytes=len(data), sha256=sha, kind=kind, path=path,
-                    captured_at=_naive_utc(captured_at) if captured_at else utcnow())
+    snap = Snapshot(
+        id=snap_id,
+        session_id=s.id,
+        mime=mime,
+        size_bytes=len(data),
+        sha256=sha,
+        kind=kind,
+        concept_block_id=concept_block_id,
+        path=path,
+        captured_at=_naive_utc(captured_at) if captured_at else None if is_deferred_book_photo else utcnow(),
+    )
     db.add(snap)
     db.commit()
     return snap

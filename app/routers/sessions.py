@@ -86,6 +86,13 @@ def _get_session(db: Session, user: User, session_id: str) -> CaptureSession:
     return s
 
 
+def _get_session_for_actor(db: Session, actor: Actor, session_id: str) -> CaptureSession:
+    s = _get_session(db, actor.user, session_id)
+    if actor.device is not None and s.device_id not in (None, actor.device.id):
+        raise HTTPException(403, "Device is not bound to this session")
+    return s
+
+
 def store_chunk(db: Session, user: User, s: CaptureSession, seq: int, fmt: str, sample_rate: int, channels: int,
                 data: bytes, claimed_sha: str | None, track: str = "teacher") -> tuple[str, AudioChunk]:
     """Idempotent: re-sending the same seq with the same bytes is a no-op ('duplicate')."""
@@ -257,7 +264,7 @@ def upload_chunk(
 ):
     """Raw audio in the request body. Safe to retry: the same seq + same bytes returns status 'duplicate'.
     Optional header `X-Content-SHA256` lets the server reject corrupted uploads."""
-    s = _get_session(db, actor.user, session_id)
+    s = _get_session_for_actor(db, actor, session_id)
     status, chunk = store_chunk(
         db, actor.user, s, seq, resolve_fmt(fmt, request.headers.get("content-type")), sample_rate, channels, data,
         request.headers.get("x-content-sha256"), track,
@@ -290,7 +297,7 @@ def upload_snapshot(
     db: Session = Depends(get_db),
 ):
     """Board / page photo as the raw request body (Content-Type image/jpeg)."""
-    s = _get_session(db, actor.user, session_id)
+    s = _get_session_for_actor(db, actor, session_id)
     if not data:
         raise HTTPException(400, "Empty body")
     if len(data) > get_settings().max_image_bytes:
@@ -340,7 +347,7 @@ def get_snapshot_image(session_id: str, snapshot_id: str, user: User = Depends(g
 def add_mark(session_id: str, body: MarkIn, actor: Actor = Depends(get_actor), db: Session = Depends(get_db)):
     """The pendant's push-button: 'important' (short press) or 'doubt' (long press), with seconds since recording started.
     Safe to retry: the same kind within 1 second of an existing mark is returned instead of duplicated."""
-    s = _get_session(db, actor.user, session_id)
+    s = _get_session_for_actor(db, actor, session_id)
     if s.status != "recording":
         raise HTTPException(409, f"Session is {s.status}; it no longer accepts marks")
     for m in s.marks:
@@ -362,7 +369,7 @@ def finish_session(
     db: Session = Depends(get_db),
 ):
     """Stop recording and start the AI pipeline. Idempotent. Poll GET /sessions/{id} until status is 'ready'."""
-    s = _get_session(db, actor.user, session_id)
+    s = _get_session_for_actor(db, actor, session_id)
     body = body or FinishIn()
     if begin_processing(db, s, body.ended_at, body.expected_chunks):
         background.add_task(process_session, s.id)

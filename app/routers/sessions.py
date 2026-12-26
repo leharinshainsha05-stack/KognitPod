@@ -5,11 +5,14 @@ The same endpoints serve the pendant (device token), the phone/desktop PWA (user
 import asyncio
 import hashlib
 import json
+import re
+import struct
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, WebSocket
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import StreamingResponse
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -21,6 +24,7 @@ from ..deps import Actor, get_actor, get_current_user, raw_body, resolve_token
 from ..models import AudioChunk, CaptureSession, Flashcard, Mark, Note, Snapshot, Subject, Task, User, new_id
 from ..pipeline.process import process_session
 from ..schemas import (
+    AudioSavedIn,
     FinishIn,
     MarkIn,
     MarkOut,
@@ -39,6 +43,7 @@ router = APIRouter(prefix="/sessions", tags=["sessions"])
 ws_router = APIRouter(tags=["sessions"])
 
 _FMT_ALIASES = {"pcm": "pcm16", "adpcm": "ima_adpcm", "opus": "ogg", "wave": "wav"}
+_RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
 
 
 # ------------------------------------------------------------------ helpers
@@ -61,7 +66,77 @@ def _naive_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo else dt
 
 
+def _build_wav(pcm_data: bytes, sample_rate: int = 16000, channels: int = 1, bits_per_sample: int = 16) -> bytes:
+    byte_rate = sample_rate * channels * (bits_per_sample // 8)
+    block_align = channels * (bits_per_sample // 8)
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + len(pcm_data),
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,  # PCM
+        channels,
+        sample_rate,
+        byte_rate,
+        block_align,
+        bits_per_sample,
+        b"data",
+        len(pcm_data),
+    )
+    return header + pcm_data
+
+
+def stitch_session_wav(db: Session, user: User, s: CaptureSession) -> bool:
+    """Assemble PCM16/WAV teacher chunks into one playable WAV file for client download & local device storage."""
+    storage = get_storage()
+    chunks = sorted([c for c in s.chunks if c.track == "teacher"], key=lambda c: c.seq)
+    if not chunks:
+        return False
+
+    first_fmt = (chunks[0].fmt or "pcm16").lower()
+    if first_fmt not in ("pcm16", "wav"):
+        # Browser/WebSocket MediaRecorder blobs (webm/ogg/m4a) cannot be safely wrapped in a WAV header
+        return False
+
+    pcm_parts: list[bytes] = []
+    sample_rate = chunks[0].sample_rate or 16000
+    channels = chunks[0].channels or 1
+
+    for idx, c in enumerate(chunks):
+        if not c.path:
+            continue
+        blob = storage.read(c.path)
+        if not blob:
+            continue
+        if c.fmt == "wav" and len(blob) > 44 and blob[:4] == b"RIFF" and blob[8:12] == b"WAVE":
+            if idx == 0:
+                sr = struct.unpack_from("<I", blob, 24)[0]
+                ch = struct.unpack_from("<H", blob, 22)[0]
+                if sr:
+                    sample_rate = sr
+                if ch:
+                    channels = ch
+            blob = blob[44:]
+        pcm_parts.append(blob)
+
+    if not pcm_parts:
+        return False
+
+    wav_bytes = _build_wav(b"".join(pcm_parts), sample_rate=sample_rate, channels=channels, bits_per_sample=16)
+    rel_path = f"u/{user.id}/s/{s.id}/raw_master.wav"
+    saved_path = storage.save(rel_path, wav_bytes)
+    s.raw_audio_path = saved_path
+    s.raw_audio_mime = "audio/wav"
+    s.raw_audio_bytes = len(wav_bytes)
+    s.raw_audio_ready = True
+    db.commit()
+    return True
+
+
 def _out(s: CaptureSession, chunk_count: int, snapshot_count: int) -> SessionOut:
+    raw_url = f"/api/v1/sessions/{s.id}/audio" if s.raw_audio_ready else None
     return SessionOut(
         id=s.id,
         source=s.source,
@@ -74,6 +149,12 @@ def _out(s: CaptureSession, chunk_count: int, snapshot_count: int) -> SessionOut
         started_at=s.started_at,
         ended_at=s.ended_at,
         duration_s=s.duration_s,
+        raw_audio_ready=bool(s.raw_audio_ready),
+        raw_audio_url=raw_url,
+        raw_audio_mime=s.raw_audio_mime or "audio/wav",
+        raw_audio_bytes=s.raw_audio_bytes,
+        raw_audio_saved_on_device=bool(s.raw_audio_saved_on_device),
+        raw_audio_saved_at=s.raw_audio_saved_at,
         chunk_count=chunk_count,
         snapshot_count=snapshot_count,
     )
@@ -225,6 +306,76 @@ def get_session(session_id: str, user: User = Depends(get_current_user), db: Ses
     )
 
 
+@router.get("/{session_id}/audio")
+def get_session_audio(session_id: str, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Stream the stitched raw audio file for playback and local save on the user's device."""
+    s = _get_session(db, user, session_id)
+    if not s.raw_audio_ready or not s.raw_audio_path:
+        raise HTTPException(404, "Raw audio is not ready yet")
+    data = get_storage().read(s.raw_audio_path)
+    if not data:
+        raise HTTPException(404, "Raw audio bytes are no longer on the server")
+
+    total = len(data)
+    mime = s.raw_audio_mime or "audio/wav"
+    range_header = request.headers.get("range")
+    if range_header:
+        m = _RANGE_RE.match(range_header.strip())
+        if not m:
+            raise HTTPException(416, "Invalid Range header")
+        start_s, end_s = m.groups()
+        start = int(start_s) if start_s else 0
+        end = int(end_s) if end_s else total - 1
+        if start >= total or end < start:
+            raise HTTPException(416, "Requested range not satisfiable", headers={"Content-Range": f"bytes */{total}"})
+        end = min(end, total - 1)
+        part = data[start : end + 1]
+        return Response(
+            part,
+            status_code=206,
+            media_type=mime,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes {start}-{end}/{total}",
+                "Content-Length": str(len(part)),
+                "Cache-Control": "no-store",
+            },
+        )
+
+    def _iter():
+        step = 65536
+        for i in range(0, total, step):
+            yield data[i : i + step]
+
+    return StreamingResponse(
+        _iter(),
+        media_type=mime,
+        headers={
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(total),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.post("/{session_id}/audio-saved", response_model=SessionOut)
+def mark_audio_saved_on_device(
+    session_id: str,
+    body: AudioSavedIn | None = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Confirm the user's device (IndexedDB / app storage) has persisted the raw audio locally."""
+    s = _get_session(db, user, session_id)
+    body = body or AudioSavedIn()
+    s.raw_audio_saved_on_device = True
+    s.raw_audio_saved_at = utcnow()
+    if body.mime:
+        s.raw_audio_mime = body.mime
+    db.commit()
+    return _out(s, len(s.chunks), len(s.snapshots))
+
+
 @router.get("/{session_id}/transcript")
 def get_transcript(session_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     s = _get_session(db, user, session_id)
@@ -310,7 +461,6 @@ def upload_snapshot(
     if dup:
         return dup
 
-    # Allow deferred notebook/textbook photos even after recording is finished
     is_deferred_book_photo = kind in ("textbook", "notes") or concept_block_id is not None
     if s.status != "recording" and not (is_deferred_book_photo and s.status == "ready"):
         raise HTTPException(409, f"Session is {s.status}; it no longer accepts photos")
@@ -368,10 +518,11 @@ def finish_session(
     actor: Actor = Depends(get_actor),
     db: Session = Depends(get_db),
 ):
-    """Stop recording and start the AI pipeline. Idempotent. Poll GET /sessions/{id} until status is 'ready'."""
+    """Stop recording, stitch raw audio, and start the AI pipeline. Idempotent."""
     s = _get_session_for_actor(db, actor, session_id)
     body = body or FinishIn()
     if begin_processing(db, s, body.ended_at, body.expected_chunks):
+        stitch_session_wav(db, actor.user, s)
         background.add_task(process_session, s.id)
     return _out(s, len(s.chunks), len(s.snapshots))
 
@@ -382,6 +533,8 @@ def reprocess_session(session_id: str, background: BackgroundTasks, user: User =
     s = _get_session(db, user, session_id)
     if s.status not in ("ready", "failed"):
         raise HTTPException(409, f"Session is {s.status}")
+    if not s.raw_audio_ready:
+        stitch_session_wav(db, user, s)
     s.status, s.error = "processing", None
     db.commit()
     background.add_task(process_session, s.id)
@@ -399,7 +552,7 @@ def delete_session(session_id: str, user: User = Depends(get_current_user), db: 
     folder = f"u/{user.id}/s/{s.id}"
     db.delete(s)
     db.commit()
-    get_storage().delete_tree(folder)  # after the commit, so database-backed storage never waits on our own transaction
+    get_storage().delete_tree(folder)
 
 
 # ------------------------------------------------------------------ websocket (desktop / browser streaming)
@@ -455,6 +608,7 @@ async def stream_session(
                         await ws.send_json({"type": "error", "detail": e.detail})
                         continue
                     if started:
+                        await run_in_threadpool(stitch_session_wav, db, actor.user, s)
                         asyncio.get_running_loop().run_in_executor(None, process_session, s.id)
                     await ws.send_json({"type": "finished", "session_id": s.id})
                     await ws.close()

@@ -140,9 +140,16 @@ class SessionCreate(BaseModel):
     language: str | None = Field(default=None, max_length=16, description="ISO code like 'en' or 'ta'; omit to auto-detect")
     started_at: UTCDateTime | None = Field(default=None, description="Set this when syncing a recording made offline")
 
+
 class FinishIn(BaseModel):
     ended_at: UTCDateTime | None = None
     expected_chunks: int | None = Field(default=None, ge=0, description="If given, finish fails with the list of missing seq numbers")
+
+
+class AudioSavedIn(BaseModel):
+    bytes: int | None = Field(default=None, ge=0)
+    mime: str = Field(default="audio/wav", max_length=40)
+    storage_kind: Literal["indexeddb", "app_files", "other"] = "indexeddb"
 
 
 class SnapshotOut(ORM):
@@ -188,6 +195,12 @@ class SessionOut(BaseModel):
     started_at: UTCDateTime
     ended_at: UTCDateTime | None
     duration_s: float | None
+    raw_audio_ready: bool = False
+    raw_audio_url: str | None = None
+    raw_audio_mime: str = "audio/wav"
+    raw_audio_bytes: int | None = None
+    raw_audio_saved_on_device: bool = False
+    raw_audio_saved_at: UTCDateTime | None = None
     chunk_count: int
     snapshot_count: int
 

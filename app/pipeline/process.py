@@ -27,10 +27,25 @@ MIN_SPEECH_LETTERS = 25  # teacher track
 MIN_WHISPER_LETTERS = 8  # student track: whispers are short
 MARK_LOOKBACK_S, MARK_LOOKAHEAD_S = 25.0, 8.0  # the button is pressed AFTER the teacher said it
 RMS_SILENCE_THRESHOLD = 180.0
+MIN_HINT_DURATION_S = 1.5
 
 _HALLUCINATION_EXACT = {
-    "", ".", "...", "takk.", "takk", "gracias.", "gracias",
-    "thank you.", "thanks for watching.", "you", "bye.",
+    "",
+    ".",
+    "...",
+    "takk.",
+    "takk",
+    "gracias.",
+    "gracias",
+    "thank you.",
+    "thank you",
+    "thanks for watching.",
+    "you",
+    "you.",
+    "bye.",
+    "bye",
+    "mbc",
+    "subtitles by",
 }
 
 
@@ -40,6 +55,7 @@ class StitchedAudio:
     sample_rate: int
     channels: int
     duration_s: float
+    total_teacher_duration_s: float
     chunk_offsets: list[tuple[int, float, float]]  # (seq, start_s, end_s)
 
 
@@ -143,6 +159,7 @@ def _stitch_teacher_wav(
     pcm_parts: list[bytes] = []
     chunk_offsets: list[tuple[int, float, float]] = []
     cursor_bytes = 0
+    total_teacher_dur = 0.0
 
     for c in chunks:
         raw = storage.read(c.path)
@@ -151,11 +168,13 @@ def _stitch_teacher_wav(
         pcm, sample_rate, channels = _strip_wav_header(raw, sample_rate, channels)
         bytes_per_sec = max(1, sample_rate * channels * 2)
         chunk_dur = len(pcm) / bytes_per_sec
+        total_teacher_dur += chunk_dur
 
         if _pcm_rms(pcm, 2) < rms_threshold:
             c.text = ""
             c.segments = []
-            c.duration_s = chunk_dur
+            if c.duration_s is None:
+                c.duration_s = round(chunk_dur, 2)
             c.transcribed = True
             c.error = None
             continue
@@ -167,7 +186,7 @@ def _stitch_teacher_wav(
         chunk_offsets.append((c.seq, start_s, end_s))
 
     if not pcm_parts:
-        return StitchedAudio(b"", sample_rate, channels, 0.0, [])
+        return StitchedAudio(b"", sample_rate, channels, 0.0, total_teacher_dur, [])
 
     merged = b"".join(pcm_parts)
     bytes_per_sec = max(1, sample_rate * channels * 2)
@@ -176,6 +195,7 @@ def _stitch_teacher_wav(
         sample_rate=sample_rate,
         channels=channels,
         duration_s=len(merged) / bytes_per_sec,
+        total_teacher_duration_s=total_teacher_dur,
         chunk_offsets=chunk_offsets,
     )
 
@@ -184,9 +204,13 @@ def _stitch_teacher_wav(
 def _transcribe_teacher_stitched(db: Session, s: CaptureSession, base_hint: str | None) -> tuple[bool, int]:
     """Returns (handled_as_stitched, failed_count)."""
     storage, asr, user = get_storage(), get_asr(), s.user
+    existing_master_ready = bool(s.raw_audio_ready and s.raw_audio_path)
     stitched = _stitch_teacher_wav(s)
     if stitched is None:
         return False, 0
+
+    if stitched.total_teacher_duration_s > 0 and s.duration_s is None:
+        s.duration_s = round(stitched.total_teacher_duration_s, 2)
 
     # Persist master WAV for frontend playback even if raw chunks are deleted later
     if stitched.wav_bytes:
@@ -197,11 +221,14 @@ def _transcribe_teacher_stitched(db: Session, s: CaptureSession, base_hint: str 
         s.raw_audio_bytes = len(stitched.wav_bytes)
         s.raw_audio_ready = True
         db.commit()
+    elif existing_master_ready:
+        # Preserve an already-persisted master WAV if chunks were previously pruned
+        s.raw_audio_ready = True
+        db.commit()
 
     teacher_chunks = {c.seq: c for c in s.chunks if c.track == "teacher"}
 
     if not stitched.wav_bytes:
-        # All teacher chunks were silent / below RMS gate
         if not user.keep_audio:
             for c in teacher_chunks.values():
                 if c.path:
@@ -210,13 +237,15 @@ def _transcribe_teacher_stitched(db: Session, s: CaptureSession, base_hint: str 
         db.commit()
         return True, 0
 
+    hint = base_hint if stitched.duration_s >= MIN_HINT_DURATION_S else None
+
     try:
         t = asr.transcribe(
             stitched.wav_bytes,
             "raw_master.wav",
             "audio/wav",
             language=s.language,
-            hint=base_hint,
+            hint=hint,
         )
         cleaned_segs = _filter_segments(t.segments or [], 0.0)
         by_seq: dict[int, list[dict]] = {seq: [] for seq, _, _ in stitched.chunk_offsets}
@@ -238,7 +267,8 @@ def _transcribe_teacher_stitched(db: Session, s: CaptureSession, base_hint: str 
             c.segments = c_segs
             c.text = " ".join(seg["text"] for seg in c_segs).strip()
             c.detected_language = (t.language or "")[:64] or None
-            c.duration_s = round(max(0.0, hi - lo), 2)
+            if c.duration_s is None:
+                c.duration_s = round(max(0.0, hi - lo), 2)
             c.transcribed = True
             c.error = None
 
@@ -268,7 +298,7 @@ def _transcribe_chunks(db: Session, s: CaptureSession) -> int:
 
     stitched_done, failed = _transcribe_teacher_stitched(db, s, base_hint)
 
-    for chunk in s.chunks:
+    for chunk in sorted(s.chunks, key=lambda c: (c.track or "", c.seq)):
         if chunk.transcribed or not chunk.path:
             continue
         if stitched_done and chunk.track == "teacher":
@@ -301,11 +331,17 @@ def build_timeline(s: CaptureSession) -> list[dict]:
     for c in sorted((c for c in s.chunks if c.track == "teacher"), key=lambda c: c.seq):
         dur = c.duration_s or 0.0
         if c.segments:
+            max_end = max((float(seg.get("end") or 0.0) for seg in c.segments), default=0.0)
+            already_cumulative = max_end > dur + 0.5
             for seg in c.segments:
-                st = seg.get("start") if seg.get("start") is not None else 0.0
-                en = seg.get("end") if seg.get("end") is not None else dur
+                st = float(seg.get("start") if seg.get("start") is not None else 0.0)
+                en = float(seg.get("end") if seg.get("end") is not None else dur)
                 if seg.get("text"):
-                    out.append({"start": st, "end": en, "text": seg["text"]})
+                    out.append({
+                        "start": st if already_cumulative else t + st,
+                        "end": en if already_cumulative else t + en,
+                        "text": seg["text"],
+                    })
         elif c.text:
             out.append({"start": t, "end": t + dur, "text": c.text.strip()})
         t += dur
@@ -332,8 +368,12 @@ def _read_snapshots(db: Session, s: CaptureSession) -> None:
             continue
         try:
             data = storage.read(snap.path)
-            out = llm.run("board", {"subject": s.subject.name if s.subject else None, "kind_hint": snap.kind}, BoardOut,
-                          images=[(data, snap.mime)])
+            out = llm.run(
+                "board",
+                {"subject": s.subject.name if s.subject else None, "kind_hint": snap.kind},
+                BoardOut,
+                images=[(data, snap.mime)],
+            )
             snap.ocr_text, snap.error = out.text, None
             snap.kind = snap.kind or out.kind  # a hint from the pendant/app ("textbook") beats the model's guess
         except Exception as e:  # noqa: BLE001
@@ -354,7 +394,9 @@ def board_photos(s: CaptureSession) -> tuple[list[dict], dict[int, str]]:
 
 
 def _board_text(photos: list[dict]) -> str:
-    return "\n\n".join(f"[{'Textbook page' if p['kind'] == 'textbook' else 'Board photo'} {p['index']}] {p['text']}" for p in photos)
+    return "\n\n".join(
+        f"[{'Textbook page' if p['kind'] == 'textbook' else 'Board photo'} {p['index']}] {p['text']}" for p in photos
+    )
 
 
 # ------------------------------------------------------------------ stage 3: notes
@@ -376,8 +418,14 @@ def _previous_cards(db: Session, s: CaptureSession, limit: int = 2) -> list[dict
     return [{"title": t, "summary": sm} for t, sm in rows]
 
 
-def build_notes(s: CaptureSession, transcript: str, photos: list[dict], marks: list[dict], student_voice: str,
-                previous: list[dict]) -> NotesOut:
+def build_notes(
+    s: CaptureSession,
+    transcript: str,
+    photos: list[dict],
+    marks: list[dict],
+    student_voice: str,
+    previous: list[dict],
+) -> NotesOut:
     cfg, llm = get_settings(), get_llm()
     tz = get_tz(s.user.timezone)
     payload: dict = {
@@ -414,8 +462,17 @@ def _create_tasks(db: Session, s: CaptureSession, notes: NotesOut) -> None:
         if not title or key in seen or key in done_titles:
             continue
         seen.add(key)
-        db.add(Task(user_id=s.user_id, session_id=s.id, title=title, kind=item.kind, due_at=parse_due(item.due, tz),
-                    source="ai", evidence=item.evidence[:500]))
+        db.add(
+            Task(
+                user_id=s.user_id,
+                session_id=s.id,
+                title=title,
+                kind=item.kind,
+                due_at=parse_due(item.due, tz),
+                source="ai",
+                evidence=item.evidence[:500],
+            )
+        )
 
 
 # ------------------------------------------------------------------ orchestration

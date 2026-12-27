@@ -38,8 +38,9 @@ class OpenAICompatASR:
         data = {"model": self.model, "response_format": "verbose_json"}
         if language:
             data["language"] = language
-        if hint:
-            data["prompt"] = hint[:800]  # biases spelling of subject-specific terms
+        clean_hint = (hint or "").strip()
+        if clean_hint:
+            data["prompt"] = clean_hint[:800]  # biases spelling of subject-specific terms
         try:
             r = post_with_retry(
                 self.client, self.url, headers=self.headers, data=data, files={"file": (filename, audio, mime)}
@@ -52,12 +53,15 @@ class OpenAICompatASR:
                 self.client, self.url, headers=self.headers, data=data, files={"file": (filename, audio, mime)}
             )
         j = r.json()
-        segs = [
-            {"start": s.get("start"), "end": s.get("end"), "text": (s.get("text") or "").strip()}
-            for s in (j.get("segments") or [])
-        ]
+        segs = []
+        for s in j.get("segments") or []:
+            text = (s.get("text") or "").strip()
+            if not text:
+                continue
+            segs.append({"start": s.get("start"), "end": s.get("end"), "text": text})
+        transcript_text = " ".join(s["text"] for s in segs).strip() if segs else (j.get("text") or "").strip()
         return Transcript(
-            text=(j.get("text") or "").strip(),
+            text=transcript_text,
             language=j.get("language"),
             duration_s=j.get("duration"),
             segments=segs,
@@ -78,14 +82,23 @@ class FasterWhisperASR:
 
     def transcribe(self, audio, filename, mime, language=None, hint=None) -> Transcript:  # pragma: no cover
         suffix = os.path.splitext(filename)[1] or ".wav"
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
-            f.write(audio)
-            path = f.name
-        try:
-            segments, info = self.model.transcribe(path, language=language, initial_prompt=hint, vad_filter=True)
-            segs = [{"start": s.start, "end": s.end, "text": s.text.strip()} for s in segments]
-        finally:
-            os.unlink(path)
+        clean_hint = (hint or "").strip() or None
+        with tempfile.TemporaryDirectory(prefix="kp_asr_") as tmpdir:
+            path = os.path.join(tmpdir, f"input{suffix}")
+            with open(path, "wb") as f:
+                f.write(audio)
+            segments, info = self.model.transcribe(
+                path,
+                language=language,
+                initial_prompt=clean_hint,
+                vad_filter=True,
+            )
+            segs = []
+            for s in segments:
+                text = (s.text or "").strip()
+                if not text:
+                    continue
+                segs.append({"start": s.start, "end": s.end, "text": text})
         return Transcript(
             text=" ".join(s["text"] for s in segs).strip(),
             language=info.language,

@@ -1,6 +1,11 @@
 """The heart of the product: recording -> transcript -> board text -> notes -> error check -> cards + tasks."""
+import audioop
+import io
 import logging
 import re
+import struct
+import wave
+from dataclasses import dataclass
 from datetime import timedelta
 
 from sqlalchemy import delete, select
@@ -21,6 +26,21 @@ log = logging.getLogger("kognitpod.pipeline")
 MIN_SPEECH_LETTERS = 25  # teacher track
 MIN_WHISPER_LETTERS = 8  # student track: whispers are short
 MARK_LOOKBACK_S, MARK_LOOKAHEAD_S = 25.0, 8.0  # the button is pressed AFTER the teacher said it
+RMS_SILENCE_THRESHOLD = 180.0
+
+_HALLUCINATION_EXACT = {
+    "", ".", "...", "takk.", "takk", "gracias.", "gracias",
+    "thank you.", "thanks for watching.", "you", "bye.",
+}
+
+
+@dataclass
+class StitchedAudio:
+    wav_bytes: bytes
+    sample_rate: int
+    channels: int
+    duration_s: float
+    chunk_offsets: list[tuple[int, float, float]]  # (seq, start_s, end_s)
 
 
 def process_session(session_id: str) -> None:
@@ -67,23 +87,199 @@ def split_text(text: str, limit: int) -> list[str]:
     return parts
 
 
+def _strip_wav_header(blob: bytes, sample_rate: int, channels: int) -> tuple[bytes, int, int]:
+    if len(blob) > 44 and blob[:4] == b"RIFF" and blob[8:12] == b"WAVE":
+        ch = struct.unpack_from("<H", blob, 22)[0] or channels
+        sr = struct.unpack_from("<I", blob, 24)[0] or sample_rate
+        return blob[44:], sr, ch
+    return blob, sample_rate, channels
+
+
+def _pcm_rms(pcm_bytes: bytes, sample_width: int = 2) -> float:
+    if not pcm_bytes or len(pcm_bytes) < sample_width:
+        return 0.0
+    usable = pcm_bytes[: len(pcm_bytes) - (len(pcm_bytes) % sample_width)]
+    return float(audioop.rms(usable, sample_width))
+
+
+def _build_wav_bytes(pcm_bytes: bytes, sample_rate: int, channels: int) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)  # pcm16
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+def _filter_segments(segments: list[dict], time_offset_s: float = 0.0) -> list[dict]:
+    cleaned: list[dict] = []
+    for seg in segments or []:
+        text = (seg.get("text") or "").strip()
+        if text.lower() in _HALLUCINATION_EXACT:
+            continue
+        start = round(max(0.0, float(seg.get("start") or 0.0) + time_offset_s), 2)
+        end = round(max(start, float(seg.get("end") or start) + time_offset_s), 2)
+        cleaned.append({**seg, "start": start, "end": end, "text": text})
+    return cleaned
+
+
+def _stitch_teacher_wav(
+    s: CaptureSession,
+    *,
+    rms_threshold: float = RMS_SILENCE_THRESHOLD,
+) -> StitchedAudio | None:
+    """Concatenate teacher chunks 0..N-1 into one WAV, skipping silent chunks via RMS gate."""
+    storage = get_storage()
+    chunks = sorted((c for c in s.chunks if c.track == "teacher" and c.path), key=lambda c: c.seq)
+    if not chunks:
+        return None
+    first_fmt = (chunks[0].fmt or "pcm16").lower()
+    if first_fmt not in ("pcm16", "wav"):
+        return None
+
+    sample_rate = chunks[0].sample_rate or 16000
+    channels = chunks[0].channels or 1
+    pcm_parts: list[bytes] = []
+    chunk_offsets: list[tuple[int, float, float]] = []
+    cursor_bytes = 0
+
+    for c in chunks:
+        raw = storage.read(c.path)
+        if not raw:
+            continue
+        pcm, sample_rate, channels = _strip_wav_header(raw, sample_rate, channels)
+        bytes_per_sec = max(1, sample_rate * channels * 2)
+        chunk_dur = len(pcm) / bytes_per_sec
+
+        if _pcm_rms(pcm, 2) < rms_threshold:
+            c.text = ""
+            c.segments = []
+            c.duration_s = chunk_dur
+            c.transcribed = True
+            c.error = None
+            continue
+
+        start_s = cursor_bytes / bytes_per_sec
+        pcm_parts.append(pcm)
+        cursor_bytes += len(pcm)
+        end_s = cursor_bytes / bytes_per_sec
+        chunk_offsets.append((c.seq, start_s, end_s))
+
+    if not pcm_parts:
+        return StitchedAudio(b"", sample_rate, channels, 0.0, [])
+
+    merged = b"".join(pcm_parts)
+    bytes_per_sec = max(1, sample_rate * channels * 2)
+    return StitchedAudio(
+        wav_bytes=_build_wav_bytes(merged, sample_rate, channels),
+        sample_rate=sample_rate,
+        channels=channels,
+        duration_s=len(merged) / bytes_per_sec,
+        chunk_offsets=chunk_offsets,
+    )
+
+
 # ------------------------------------------------------------------ stage 1: audio
+def _transcribe_teacher_stitched(db: Session, s: CaptureSession, base_hint: str | None) -> tuple[bool, int]:
+    """Returns (handled_as_stitched, failed_count)."""
+    storage, asr, user = get_storage(), get_asr(), s.user
+    stitched = _stitch_teacher_wav(s)
+    if stitched is None:
+        return False, 0
+
+    # Persist master WAV for frontend playback even if raw chunks are deleted later
+    if stitched.wav_bytes:
+        master_key = f"u/{user.id}/s/{s.id}/raw_master.wav"
+        storage.save(master_key, stitched.wav_bytes)
+        s.raw_audio_path = master_key
+        s.raw_audio_mime = "audio/wav"
+        s.raw_audio_bytes = len(stitched.wav_bytes)
+        s.raw_audio_ready = True
+        db.commit()
+
+    teacher_chunks = {c.seq: c for c in s.chunks if c.track == "teacher"}
+
+    if not stitched.wav_bytes:
+        # All teacher chunks were silent / below RMS gate
+        if not user.keep_audio:
+            for c in teacher_chunks.values():
+                if c.path:
+                    storage.delete(c.path)
+                    c.path = None
+        db.commit()
+        return True, 0
+
+    try:
+        t = asr.transcribe(
+            stitched.wav_bytes,
+            "raw_master.wav",
+            "audio/wav",
+            language=s.language,
+            hint=base_hint,
+        )
+        cleaned_segs = _filter_segments(t.segments or [], 0.0)
+        by_seq: dict[int, list[dict]] = {seq: [] for seq, _, _ in stitched.chunk_offsets}
+
+        for seg in cleaned_segs:
+            mid = (seg["start"] + seg["end"]) / 2.0
+            target_seq = stitched.chunk_offsets[-1][0]
+            for seq, lo, hi in stitched.chunk_offsets:
+                if lo <= mid <= hi:
+                    target_seq = seq
+                    break
+            by_seq[target_seq].append(seg)
+
+        for seq, lo, hi in stitched.chunk_offsets:
+            c = teacher_chunks.get(seq)
+            if c is None:
+                continue
+            c_segs = by_seq.get(seq, [])
+            c.segments = c_segs
+            c.text = " ".join(seg["text"] for seg in c_segs).strip()
+            c.detected_language = (t.language or "")[:64] or None
+            c.duration_s = round(max(0.0, hi - lo), 2)
+            c.transcribed = True
+            c.error = None
+
+        if not user.keep_audio:
+            for c in teacher_chunks.values():
+                if c.path:
+                    storage.delete(c.path)
+                    c.path = None
+        db.commit()
+        return True, 0
+    except Exception as e:  # noqa: BLE001
+        log.warning("stitched transcription failed for session %s: %s", s.id, e)
+        for seq, _, _ in stitched.chunk_offsets:
+            c = teacher_chunks.get(seq)
+            if c is not None:
+                c.error = f"{type(e).__name__}: {e}"[:300]
+        db.commit()
+        return True, len(stitched.chunk_offsets)
+
+
 def _transcribe_chunks(db: Session, s: CaptureSession) -> int:
     """Returns the number of chunks that failed."""
     asr, storage, user = get_asr(), get_storage(), s.user
     base_hint = None
     if s.subject:
         base_hint = f"{s.subject.name} lecture" + (f" by {s.subject.teacher}" if s.subject.teacher else "")
-    failed = 0
+
+    stitched_done, failed = _transcribe_teacher_stitched(db, s, base_hint)
+
     for chunk in s.chunks:
         if chunk.transcribed or not chunk.path:
+            continue
+        if stitched_done and chunk.track == "teacher":
             continue
         try:
             audio, fname, mime, dur = prepare_for_asr(storage.read(chunk.path), chunk.fmt, chunk.sample_rate, chunk.channels)
             hint = base_hint if chunk.track == "teacher" else "student quietly whispering a question or a reminder"
             t = asr.transcribe(audio, fname, mime, language=s.language, hint=hint)
-            chunk.text = t.text
-            chunk.segments = t.segments
+            cleaned_segs = _filter_segments(t.segments or [], 0.0)
+            chunk.segments = cleaned_segs
+            chunk.text = " ".join(seg["text"] for seg in cleaned_segs).strip() if cleaned_segs else (t.text or "").strip()
             chunk.detected_language = (t.language or "")[:64] or None
             chunk.duration_s = t.duration_s or dur
             chunk.transcribed = True
@@ -109,7 +305,7 @@ def build_timeline(s: CaptureSession) -> list[dict]:
                 st = seg.get("start") if seg.get("start") is not None else 0.0
                 en = seg.get("end") if seg.get("end") is not None else dur
                 if seg.get("text"):
-                    out.append({"start": t + st, "end": t + en, "text": seg["text"]})
+                    out.append({"start": st, "end": en, "text": seg["text"]})
         elif c.text:
             out.append({"start": t, "end": t + dur, "text": c.text.strip()})
         t += dur
@@ -234,7 +430,7 @@ def _process(db: Session, session_id: str) -> None:
     failed_chunks = _transcribe_chunks(db, s)
     _read_snapshots(db, s)
 
-    teacher = [c.text.strip() for c in s.chunks if c.track == "teacher" and c.text and c.text.strip()]
+    teacher = [c.text.strip() for c in sorted(s.chunks, key=lambda c: c.seq) if c.track == "teacher" and c.text and c.text.strip()]
     student = [c.text.strip() for c in sorted(s.chunks, key=lambda c: c.seq) if c.track == "student" and c.text and c.text.strip()]
     transcript = "\n".join(teacher)
     if not has_speech(transcript):

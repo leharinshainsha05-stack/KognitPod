@@ -174,8 +174,18 @@ def _get_session_for_actor(db: Session, actor: Actor, session_id: str) -> Captur
     return s
 
 
-def store_chunk(db: Session, user: User, s: CaptureSession, seq: int, fmt: str, sample_rate: int, channels: int,
-                data: bytes, claimed_sha: str | None, track: str = "teacher") -> tuple[str, AudioChunk]:
+def store_chunk(
+    db: Session,
+    user: User,
+    s: CaptureSession,
+    seq: int,
+    fmt: str,
+    sample_rate: int,
+    channels: int,
+    data: bytes,
+    claimed_sha: str | None,
+    track: str = "teacher",
+) -> tuple[str, AudioChunk]:
     """Idempotent: re-sending the same seq with the same bytes is a no-op ('duplicate')."""
     cfg = get_settings()
     if not data:
@@ -189,7 +199,13 @@ def store_chunk(db: Session, user: User, s: CaptureSession, seq: int, fmt: str, 
         raise HTTPException(422, "Checksum mismatch: the upload was corrupted, send the chunk again")
 
     def _existing() -> AudioChunk | None:
-        return db.scalar(select(AudioChunk).where(AudioChunk.session_id == s.id, AudioChunk.track == track, AudioChunk.seq == seq))
+        return db.scalar(
+            select(AudioChunk).where(
+                AudioChunk.session_id == s.id,
+                AudioChunk.track == track,
+                AudioChunk.seq == seq,
+            )
+        )
 
     existing = _existing()
     if existing:
@@ -201,8 +217,15 @@ def store_chunk(db: Session, user: User, s: CaptureSession, seq: int, fmt: str, 
 
     path = get_storage().save(f"u/{user.id}/s/{s.id}/chunk_{track}_{seq:06d}.bin", data)
     chunk = AudioChunk(
-        session_id=s.id, track=track, seq=seq, fmt=fmt, sample_rate=sample_rate, channels=channels, path=path,
-        size_bytes=len(data), sha256=sha,
+        session_id=s.id,
+        track=track,
+        seq=seq,
+        fmt=fmt,
+        sample_rate=sample_rate,
+        channels=channels,
+        path=path,
+        size_bytes=len(data),
+        sha256=sha,
     )
     db.add(chunk)
     try:
@@ -220,12 +243,22 @@ def begin_processing(db: Session, s: CaptureSession, ended_at: datetime | None, 
     """recording -> processing. Returns False if it was already past 'recording' (idempotent finish)."""
     if s.status != "recording":
         return False
-    have = {c.seq for c in s.chunks if c.track == "teacher"}
+    db.expire(s, ["chunks", "snapshots"])
+    have = set(
+        db.scalars(
+            select(AudioChunk.seq).where(AudioChunk.session_id == s.id, AudioChunk.track == "teacher")
+        ).all()
+    )
     if expected_chunks is not None:
         missing = [i for i in range(expected_chunks) if i not in have]
         if missing:
-            raise HTTPException(409, {"message": "Some chunks never arrived; upload them, then finish again", "missing": missing[:500]})
-    if not s.chunks and not s.snapshots:
+            raise HTTPException(
+                409,
+                {"message": "Some chunks never arrived; upload them, then finish again", "missing": missing[:500]},
+            )
+    chunk_total = db.scalar(select(func.count()).where(AudioChunk.session_id == s.id)) or 0
+    snap_total = db.scalar(select(func.count()).where(Snapshot.session_id == s.id)) or 0
+    if not chunk_total and not snap_total:
         raise HTTPException(400, "Nothing was uploaded for this session")
     s.status = "processing"
     s.error = None
@@ -287,8 +320,20 @@ def list_sessions(
         q = q.where(CaptureSession.subject_id == subject_id)
     rows = db.scalars(q.order_by(CaptureSession.started_at.desc()).limit(limit).offset(offset)).all()
     ids = [r.id for r in rows]
-    chunk_counts = dict(db.execute(select(AudioChunk.session_id, func.count()).where(AudioChunk.session_id.in_(ids)).group_by(AudioChunk.session_id)).all()) if ids else {}
-    snap_counts = dict(db.execute(select(Snapshot.session_id, func.count()).where(Snapshot.session_id.in_(ids)).group_by(Snapshot.session_id)).all()) if ids else {}
+    chunk_counts = (
+        dict(
+            db.execute(select(AudioChunk.session_id, func.count()).where(AudioChunk.session_id.in_(ids)).group_by(AudioChunk.session_id)).all()
+        )
+        if ids
+        else {}
+    )
+    snap_counts = (
+        dict(
+            db.execute(select(Snapshot.session_id, func.count()).where(Snapshot.session_id.in_(ids)).group_by(Snapshot.session_id)).all()
+        )
+        if ids
+        else {}
+    )
     return [_out(r, chunk_counts.get(r.id, 0), snap_counts.get(r.id, 0)) for r in rows]
 
 
@@ -380,12 +425,20 @@ def mark_audio_saved_on_device(
 def get_transcript(session_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     s = _get_session(db, user, session_id)
     note = s.note
+    ordered_chunks = sorted(s.chunks, key=lambda c: (c.track or "", c.seq))
     return {
         "session_id": s.id,
         "text": note.transcript if note else "",
         "chunks": [
-            {"seq": c.seq, "text": c.text, "segments": c.segments, "language": c.detected_language, "error": c.error}
-            for c in s.chunks
+            {
+                "seq": c.seq,
+                "track": c.track,
+                "text": c.text,
+                "segments": c.segments,
+                "language": c.detected_language,
+                "error": c.error,
+            }
+            for c in ordered_chunks
         ],
     }
 
@@ -417,8 +470,16 @@ def upload_chunk(
     Optional header `X-Content-SHA256` lets the server reject corrupted uploads."""
     s = _get_session_for_actor(db, actor, session_id)
     status, chunk = store_chunk(
-        db, actor.user, s, seq, resolve_fmt(fmt, request.headers.get("content-type")), sample_rate, channels, data,
-        request.headers.get("x-content-sha256"), track,
+        db,
+        actor.user,
+        s,
+        seq,
+        resolve_fmt(fmt, request.headers.get("content-type")),
+        sample_rate,
+        channels,
+        data,
+        request.headers.get("x-content-sha256"),
+        track,
     )
     if status == "duplicate":
         response.status_code = 200
@@ -518,11 +579,10 @@ def finish_session(
     actor: Actor = Depends(get_actor),
     db: Session = Depends(get_db),
 ):
-    """Stop recording, stitch raw audio, and start the AI pipeline. Idempotent."""
+    """Stop recording and start the AI pipeline (which stitches raw audio before STT). Idempotent."""
     s = _get_session_for_actor(db, actor, session_id)
     body = body or FinishIn()
     if begin_processing(db, s, body.ended_at, body.expected_chunks):
-        stitch_session_wav(db, actor.user, s)
         background.add_task(process_session, s.id)
     return _out(s, len(s.chunks), len(s.snapshots))
 
@@ -580,7 +640,9 @@ async def stream_session(
             await ws.close(code=4400)
             return
         await ws.accept()
-        next_seq = (await run_in_threadpool(lambda: db.scalar(select(func.max(AudioChunk.seq)).where(AudioChunk.session_id == s.id, AudioChunk.track == "teacher"))))
+        next_seq = await run_in_threadpool(
+            lambda: db.scalar(select(func.max(AudioChunk.seq)).where(AudioChunk.session_id == s.id, AudioChunk.track == "teacher"))
+        )
         next_seq = 0 if next_seq is None else next_seq + 1
         while True:
             msg = await ws.receive()
@@ -608,7 +670,6 @@ async def stream_session(
                         await ws.send_json({"type": "error", "detail": e.detail})
                         continue
                     if started:
-                        await run_in_threadpool(stitch_session_wav, db, actor.user, s)
                         asyncio.get_running_loop().run_in_executor(None, process_session, s.id)
                     await ws.send_json({"type": "finished", "session_id": s.id})
                     await ws.close()

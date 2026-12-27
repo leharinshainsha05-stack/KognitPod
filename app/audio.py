@@ -6,6 +6,7 @@ Supported chunk formats (`fmt`):
              (low nibble first; predictor=0, step index=0 at the START OF EVERY CHUNK)
   wav, webm, ogg, mp3, m4a, mp4, flac   already a container      -> passed straight to the ASR provider
 """
+import audioop
 import struct
 
 CONTAINER_FORMATS = {
@@ -109,6 +110,44 @@ def ima_adpcm_encode(pcm: bytes) -> bytes:
     return bytes(nibbles[i] | (nibbles[i + 1] << 4) for i in range(0, len(nibbles), 2))
 
 
+def strip_wav_header(blob: bytes, sample_rate: int = 16000, channels: int = 1) -> tuple[bytes, int, int]:
+    """Return (pcm16_bytes, sample_rate, channels), stripping a 44-byte RIFF/WAVE header if present."""
+    if len(blob) > 44 and blob[:4] == b"RIFF" and blob[8:12] == b"WAVE":
+        ch = struct.unpack_from("<H", blob, 22)[0] or channels
+        sr = struct.unpack_from("<I", blob, 24)[0] or sample_rate
+        return blob[44:], sr, ch
+    return blob, sample_rate, channels
+
+
+def decode_chunk_to_pcm16(
+    blob: bytes,
+    fmt: str,
+    sample_rate: int = 16000,
+    channels: int = 1,
+) -> tuple[bytes | None, int, int]:
+    """Decode raw/WAV chunk bytes into PCM16 LE. Returns (None, sr, ch) for compressed containers."""
+    norm_fmt = (fmt or "pcm16").lower()
+    if norm_fmt == "pcm16":
+        usable = blob[: len(blob) - (len(blob) % 2)]
+        return usable, sample_rate or 16000, channels or 1
+    if norm_fmt == "ima_adpcm":
+        pcm = ima_adpcm_decode(blob)
+        return pcm, sample_rate or 16000, channels or 1
+    if norm_fmt == "wav":
+        pcm, sr, ch = strip_wav_header(blob, sample_rate or 16000, channels or 1)
+        usable = pcm[: len(pcm) - (len(pcm) % 2)]
+        return usable, sr, ch
+    return None, sample_rate or 16000, channels or 1
+
+
+def pcm16_rms(pcm: bytes, sample_width: int = 2) -> float:
+    """Compute RMS energy of PCM16 audio for silence/VAD gating."""
+    if not pcm or len(pcm) < sample_width:
+        return 0.0
+    usable = pcm[: len(pcm) - (len(pcm) % sample_width)]
+    return float(audioop.rms(usable, sample_width))
+
+
 def pcm16_to_wav(pcm: bytes, sample_rate: int = 16000, channels: int = 1) -> bytes:
     byte_rate = sample_rate * channels * 2
     header = b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVE"
@@ -123,12 +162,13 @@ def pcm_duration_s(pcm: bytes, sample_rate: int, channels: int = 1) -> float:
 
 def prepare_for_asr(data: bytes, fmt: str, sample_rate: int, channels: int) -> tuple[bytes, str, str, float | None]:
     """Returns (bytes, filename, mime, duration_hint_seconds)."""
-    if fmt == "pcm16":
+    norm_fmt = (fmt or "pcm16").lower()
+    if norm_fmt == "pcm16":
         wav = pcm16_to_wav(data, sample_rate, channels)
         return wav, "audio.wav", "audio/wav", pcm_duration_s(data, sample_rate, channels)
-    if fmt == "ima_adpcm":
+    if norm_fmt == "ima_adpcm":
         pcm = ima_adpcm_decode(data)
         wav = pcm16_to_wav(pcm, sample_rate, channels)
         return wav, "audio.wav", "audio/wav", pcm_duration_s(pcm, sample_rate, channels)
-    name, mime = CONTAINER_FORMATS[fmt]
+    name, mime = CONTAINER_FORMATS[norm_fmt]
     return data, name, mime, None
